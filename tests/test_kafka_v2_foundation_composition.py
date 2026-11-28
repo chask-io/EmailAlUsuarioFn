@@ -219,11 +219,22 @@ def test_nested_v2_reaches_real_foundation_resolution_business_notify_and_comple
     assert authority_client is client
     assert is_v2 is True
     assert client.scoped_headers(resolved)["X-Chask-Kafka-Physical-Target"] == "EmailAlUsuarioFn"
+    wire_event = resolved.model_dump()
+    assert wire_event["environment"] == "dev"
+    assert wire_event["physical_target"] == "EmailAlUsuarioFn"
+    from chask_foundation.backend.models import OrchestrationEvent
+
+    reparsed = OrchestrationEvent.model_validate(wire_event)
+    assert reparsed.environment == "dev"
+    assert reparsed.physical_target == "EmailAlUsuarioFn"
+    reresolved = client.resolve(reparsed, request_id="roundtrip-request")
+    assert reresolved.environment == "dev"
+    assert client.scoped_headers(reresolved)["X-Chask-Kafka-Physical-Target"] == "EmailAlUsuarioFn"
 
     result = handler.FunctionBackend(resolved).process_request()
     assert result.startswith("Se ha enviado un correo")
     assert handler.send_response_to_orchestrator(resolved, result) is True
     assert handler.notify_agent_available(resolved) is True
     client.complete(resolved, outcome="completed")
-    assert len([url for url, _ in session.calls if url.endswith("/exchange")]) == 1
+    assert len([url for url, _ in session.calls if url.endswith("/exchange")]) == 2
     assert len([url for url, _ in session.calls if url.endswith("/complete")]) == 1
