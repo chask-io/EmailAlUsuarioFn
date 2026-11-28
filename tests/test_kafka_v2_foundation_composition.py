@@ -59,6 +59,7 @@ def _parent():
         "branch": "test",
         "connection_key": "connection-1",
         "environment": "dev",
+        "physical_target": "EmailAlUsuarioFn",
         "orchestration_session_uuid": "session-1",
         "function_uuid": "function-1",
         "role": "email_reply",
