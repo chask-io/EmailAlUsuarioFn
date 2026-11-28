@@ -112,7 +112,7 @@ def test_v2_response_forwards_canonical_child_with_parent_token(monkeypatch):
         extra_params={"tool_call_id": "tool-1", "tool_name": "email", "is_error": False},
     )
     orchestrator = FakeOrchestrator(
-        {"status_code": 201, "uuid": "child-event", "event": child}
+        {"status_code": 201, "uuid": "child-event", "kafka_job_event": child}
     )
     handler = _load_handler(monkeypatch, orchestrator)
     parent = _resolved_parent()

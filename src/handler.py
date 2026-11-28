@@ -26,6 +26,7 @@ from chask_foundation.api.kafka_job_authority import (
     KafkaJobAuthorityClient,
     canonical_kafka_job_event,
 )
+from chask_foundation.kafka.serialization import assert_credential_free
 from api.orchestrator_requests import orchestrator_api_manager
 
 # Import the backend class that contains business logic
@@ -96,10 +97,13 @@ def parse_event(event: Dict[str, Any]) -> OrchestrationEvent:
     event = _unwrap_event(event)
     _validate_v2_invocation_envelope(event)
     if event.get("contract_version") == 2:
+        assert_credential_free(event)
         return OrchestrationEvent.model_validate(event)
     orchestration_event_data = event.get("orchestration_event")
     if not orchestration_event_data:
         raise ValueError("Missing 'orchestration_event' in Lambda event")
+    if orchestration_event_data.get("contract_version") == 2:
+        assert_credential_free(orchestration_event_data)
     return OrchestrationEvent.model_validate(orchestration_event_data)
 
 
