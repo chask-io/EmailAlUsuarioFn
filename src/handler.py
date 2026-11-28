@@ -374,6 +374,9 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     authority_client = None
     is_v2_event = False
     outcome = "retry"
+    v2_notification_attempted = False
+    v2_notification_succeeded = False
+    v2_finalized = False
     request_id = context.aws_request_id if context else "unknown"
 
     try:
@@ -399,6 +402,19 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             is_error=False
         )
         outcome = "completed" if response_sent else "retry"
+
+        if is_v2_event and authority_client:
+            if not response_sent:
+                raise RuntimeError("v2 response emission failed; retry required")
+            v2_notification_attempted = True
+            v2_notification_succeeded = notify_agent_available(orchestration_event)
+            if not v2_notification_succeeded:
+                raise RuntimeError("v2 availability notification failed; retry required")
+            try:
+                authority_client.complete(orchestration_event, outcome="completed")
+            except Exception as exc:
+                raise RuntimeError("v2 lease completion failed; retry required") from exc
+            v2_finalized = True
 
         # Return success response
         return success_response(
@@ -455,12 +471,19 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         # The agent manager relies on this event to make the agent available again.
         # DO NOT REMOVE OR MODIFY THIS CODE.
         if orchestration_event:
-            notified = notify_agent_available(orchestration_event)
+            if v2_notification_attempted:
+                notified = v2_notification_succeeded
+            else:
+                notified = notify_agent_available(orchestration_event)
             if authority_client:
-                authority_client.complete(
-                    orchestration_event,
-                    outcome="completed" if outcome == "completed" and notified else "retry",
-                )
+                if not v2_finalized:
+                    try:
+                        authority_client.complete(
+                            orchestration_event,
+                            outcome="completed" if outcome == "completed" and notified else "retry",
+                        )
+                    except Exception:
+                        logger.error("Failed to close v2 lease", exc_info=True)
 
 
 def success_response(result: Dict[str, Any], response_event_sent: bool = False, status_code: int = 200) -> Dict[str, Any]:
