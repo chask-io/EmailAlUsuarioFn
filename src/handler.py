@@ -19,8 +19,13 @@ Specifically, implement the process_request() method in the FunctionBackend clas
 
 import json
 import logging
+import uuid
 from typing import Dict, Any, Optional
 from chask_foundation.backend.models import OrchestrationEvent
+from chask_foundation.api.kafka_job_authority import (
+    KafkaJobAuthorityClient,
+    canonical_kafka_job_event,
+)
 from api.orchestrator_requests import orchestrator_api_manager
 
 # Import the backend class that contains business logic
@@ -29,6 +34,50 @@ from backend import FunctionBackend
 # Configure logging
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
+
+_V2_FORBIDDEN_INVOCATION_KEYS = frozenset(
+    {
+        "access_token",
+        "actor_access_token",
+        "agent_credential",
+        "agent_key",
+        "api_key",
+        "anthropic_api_key",
+        "credential",
+        "credentials",
+        "openai_api_key",
+        "provider_api_key",
+        "provider_credential",
+        "provider_token",
+        "token",
+    }
+)
+
+
+def _unwrap_event(event: Any) -> Dict[str, Any]:
+    if isinstance(event, str):
+        event = json.loads(event)
+    if not isinstance(event, dict):
+        raise ValueError("Lambda event must be an object")
+    if "body" in event:
+        body = event["body"]
+        event = json.loads(body) if isinstance(body, str) else body
+    if not isinstance(event, dict):
+        raise ValueError("Lambda event body must be an object")
+    return event
+
+
+def _validate_v2_invocation_envelope(event: Dict[str, Any]) -> None:
+    candidates = [event]
+    nested = event.get("orchestration_event")
+    if isinstance(nested, dict):
+        candidates.append(nested)
+    for candidate in candidates:
+        if candidate.get("contract_version") != 2:
+            continue
+        forbidden = sorted(_V2_FORBIDDEN_INVOCATION_KEYS.intersection(candidate))
+        if forbidden:
+            raise ValueError("contract v2 invocation contains forbidden credentials")
 
 
 def parse_event(event: Dict[str, Any]) -> OrchestrationEvent:
@@ -44,21 +93,28 @@ def parse_event(event: Dict[str, Any]) -> OrchestrationEvent:
     Raises:
         ValueError: If event is malformed or missing required fields
     """
-    # Handle stringified JSON
-    if isinstance(event, str):
-        event = json.loads(event)
-
-    # Handle API Gateway format (nested body)
-    if "body" in event:
-        body = event["body"]
-        event = json.loads(body) if isinstance(body, str) else body
-
-    # Extract and validate orchestration event
+    event = _unwrap_event(event)
+    _validate_v2_invocation_envelope(event)
+    if event.get("contract_version") == 2:
+        return OrchestrationEvent.model_validate(event)
     orchestration_event_data = event.get("orchestration_event")
     if not orchestration_event_data:
         raise ValueError("Missing 'orchestration_event' in Lambda event")
-
     return OrchestrationEvent.model_validate(orchestration_event_data)
+
+
+def _resolve_event(
+    event: Dict[str, Any],
+) -> tuple[OrchestrationEvent, Optional[KafkaJobAuthorityClient], bool]:
+    orchestration_event = parse_event(_unwrap_event(event))
+    if orchestration_event.contract_version != 2:
+        return orchestration_event, None, False
+    authority_client = KafkaJobAuthorityClient()
+    resolved_event = authority_client.resolve(
+        orchestration_event,
+        request_id=str(uuid.uuid4()),
+    )
+    return resolved_event, authority_client, True
 
 
 def send_response_to_orchestrator(
@@ -159,20 +215,31 @@ def send_response_to_orchestrator(
         if not evolved_uuid:
             raise Exception("API response missing uuid for evolved event")
 
-        response_event = orchestration_event.model_copy(deep=True)
-        response_event.event_id = evolved_uuid
-        response_event.event_type = "function_call_response"
-        response_event.source = "agent"
-        response_event.target = "orchestrator"
-        response_event.prompt = message
-        response_event.extra_params = evolve_response.get("extra_params", extra_params)
+        if orchestration_event.contract_version == 2:
+            response_event = canonical_kafka_job_event(
+                orchestration_event,
+                evolve_response,
+                event_type="function_call_response",
+                source="agent",
+                target="orchestrator",
+                prompt=message,
+                extra_params=extra_params,
+            )
+        else:
+            response_event = orchestration_event.model_copy(deep=True)
+            response_event.event_id = evolved_uuid
+            response_event.event_type = "function_call_response"
+            response_event.source = "agent"
+            response_event.target = "orchestrator"
+            response_event.prompt = message
+            response_event.extra_params = evolve_response.get("extra_params", extra_params)
 
         # Send the evolved orchestration event to orchestrator
         orchestrator_api_manager.call(
             "forward_oe_to_kafka",
             orchestration_event=response_event.model_dump(),
             topic="orchestrator",
-            access_token=response_event.access_token,
+            access_token=orchestration_event.access_token,
             organization_id=response_event.organization.organization_id,
         )
 
@@ -187,7 +254,7 @@ def send_response_to_orchestrator(
         return False
 
 
-def notify_agent_available(orchestration_event: OrchestrationEvent) -> None:
+def notify_agent_available(orchestration_event: OrchestrationEvent) -> bool:
     """
     Notify the orchestrator that the agent is available again.
 
@@ -212,7 +279,7 @@ def notify_agent_available(orchestration_event: OrchestrationEvent) -> None:
         if is_test or is_node_test:
             test_type = "node test" if is_node_test else "function test"
             logger.info(f"Skipping agent liberation for {test_type} execution")
-            return
+            return True
 
         # Evolve the event to create a linked agent_available child event
         # This maintains parent-child relationships via evolved_from_uuid
@@ -232,25 +299,35 @@ def notify_agent_available(orchestration_event: OrchestrationEvent) -> None:
             error_msg = evolve_response.get("error", "Unknown error")
             raise Exception(f"Failed to evolve event: {error_msg}")
 
-        # Reconstruct the evolved event for Kafka forwarding
         evolved_uuid = evolve_response.get("uuid")
         if not evolved_uuid:
             raise Exception("API response missing uuid for evolved event")
 
-        agent_event = orchestration_event.model_copy(deep=True)
-        agent_event.event_id = evolved_uuid
-        agent_event.event_type = "agent_available"
-        agent_event.source = "agent"
-        agent_event.target = "agent_manager"
-        agent_event.prompt = ""
-        agent_event.extra_params = evolve_response.get("extra_params", {})
+        if orchestration_event.contract_version == 2:
+            agent_event = canonical_kafka_job_event(
+                orchestration_event,
+                evolve_response,
+                event_type="agent_available",
+                source="agent",
+                target="agent_manager",
+                prompt="",
+                extra_params={},
+            )
+        else:
+            agent_event = orchestration_event.model_copy(deep=True)
+            agent_event.event_id = evolved_uuid
+            agent_event.event_type = "agent_available"
+            agent_event.source = "agent"
+            agent_event.target = "agent_manager"
+            agent_event.prompt = ""
+            agent_event.extra_params = evolve_response.get("extra_params", {})
 
         # Send the evolved orchestration event to the agent manager
         orchestrator_api_manager.call(
             "forward_oe_to_kafka",
             orchestration_event=agent_event.model_dump(),
             topic="agent_manager",
-            access_token=agent_event.access_token,
+            access_token=orchestration_event.access_token,
             organization_id=agent_event.organization.organization_id,
         )
 
@@ -258,11 +335,13 @@ def notify_agent_available(orchestration_event: OrchestrationEvent) -> None:
             f"Agent marked as available "
             f"[evolved from {orchestration_event.event_id} -> {evolved_uuid}]"
         )
+        return True
 
     except Exception as e:
         # CRITICAL: Suppress all exceptions to prevent masking original errors
         # Log the error but DO NOT re-raise
         logger.error(f"Failed to notify agent available (non-fatal): {e}")
+        return False
 
 
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
@@ -288,13 +367,16 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
     """
     backend = None
     orchestration_event = None
+    authority_client = None
+    is_v2_event = False
+    outcome = "retry"
     request_id = context.aws_request_id if context else "unknown"
 
     try:
         logger.info(f"[{request_id}] Lambda invoked")
 
         # Parse and validate event
-        orchestration_event = parse_event(event)
+        orchestration_event, authority_client, is_v2_event = _resolve_event(event)
 
         logger.info(
             f"Processing event for org: {orchestration_event.organization.organization_id}"
@@ -312,6 +394,7 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
             result,
             is_error=False
         )
+        outcome = "completed" if response_sent else "retry"
 
         # Return success response
         return success_response(
@@ -368,7 +451,12 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         # The agent manager relies on this event to make the agent available again.
         # DO NOT REMOVE OR MODIFY THIS CODE.
         if orchestration_event:
-            notify_agent_available(orchestration_event)
+            notified = notify_agent_available(orchestration_event)
+            if authority_client:
+                authority_client.complete(
+                    orchestration_event,
+                    outcome="completed" if outcome == "completed" and notified else "retry",
+                )
 
 
 def success_response(result: Dict[str, Any], response_event_sent: bool = False, status_code: int = 200) -> Dict[str, Any]:

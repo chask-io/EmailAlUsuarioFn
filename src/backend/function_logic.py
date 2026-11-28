@@ -11,6 +11,7 @@ import logging
 from typing import Any, Dict, List
 
 from chask_foundation.backend.models import OrchestrationEvent
+from chask_foundation.api.kafka_job_authority import canonical_kafka_job_event
 
 from api.orchestrator_requests import orchestrator_api_manager
 
@@ -279,21 +280,32 @@ class FunctionBackend:
         if not evolved_uuid:
             raise RuntimeError("API response missing uuid for evolved email_to_user event")
 
-        email_event = oe.model_copy(deep=True)
-        email_event.channel_id = selected_thread["uuid"]
-        email_event.event_id = evolved_uuid
-        email_event.event_type = "email_to_user"
-        email_event.source = "agent_EmailToUser"
-        email_event.target = "email"
-        email_event.prompt = reasoning
-        email_event.extra_params = evolve_response.get("extra_params", extra_params)
+        if oe.contract_version == 2:
+            email_event = canonical_kafka_job_event(
+                oe,
+                evolve_response,
+                event_type="email_to_user",
+                source="agent_EmailToUser",
+                target="email",
+                prompt=reasoning,
+                extra_params=extra_params,
+            )
+        else:
+            email_event = oe.model_copy(deep=True)
+            email_event.channel_id = selected_thread["uuid"]
+            email_event.event_id = evolved_uuid
+            email_event.event_type = "email_to_user"
+            email_event.source = "agent_EmailToUser"
+            email_event.target = "email"
+            email_event.prompt = reasoning
+            email_event.extra_params = evolve_response.get("extra_params", extra_params)
 
         logger.info("Sending email_to_user event to orchestrator via Kafka")
         orchestrator_api_manager.call(
             "forward_oe_to_kafka",
             orchestration_event=email_event.model_dump(),
             topic="orchestrator",
-            access_token=email_event.access_token,
+            access_token=oe.access_token,
             organization_id=email_event.organization.organization_id,
         )
         logger.info(f"email_to_user event sent [evolved from {oe.event_id} -> {evolved_uuid}]")
