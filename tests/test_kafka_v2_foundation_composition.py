@@ -4,6 +4,8 @@ import types
 from pathlib import Path
 
 from chask_foundation.api.kafka_job_authority import KafkaJobAuthorityClient
+from chask_foundation.backend import dynamic_event_types
+from chask_foundation.backend.dynamic_event_types import FALLBACK_EVENT_TYPES
 
 
 class _Response:
@@ -183,6 +185,7 @@ def test_nested_v2_reaches_real_foundation_resolution_business_notify_and_comple
             "function_uuid": "function-1",
             "action": "function_call",
             "role": "email_reply",
+            "physical_target": "EmailAlUsuarioFn",
             "allowed_actions": ["reply"],
             "approval_required": True,
         },
@@ -202,6 +205,7 @@ def test_nested_v2_reaches_real_foundation_resolution_business_notify_and_comple
         session=session,
     )
     handler = _load_handler(monkeypatch, manager)
+    monkeypatch.setattr(dynamic_event_types, "get_valid_event_types", lambda force_refresh=False: FALLBACK_EVENT_TYPES)
     monkeypatch.setattr(handler, "KafkaJobAuthorityClient", lambda: client)
     nested = {"orchestration_event": parent}
     assert handler.parse_event(nested).event_id == parent["event_id"]
@@ -214,6 +218,7 @@ def test_nested_v2_reaches_real_foundation_resolution_business_notify_and_comple
     resolved, authority_client, is_v2 = handler._resolve_event(nested)
     assert authority_client is client
     assert is_v2 is True
+    assert client.scoped_headers(resolved)["X-Chask-Kafka-Physical-Target"] == "EmailAlUsuarioFn"
 
     result = handler.FunctionBackend(resolved).process_request()
     assert result.startswith("Se ha enviado un correo")
