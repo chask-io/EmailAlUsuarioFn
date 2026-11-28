@@ -103,7 +103,7 @@ def parse_event(event: Dict[str, Any]) -> OrchestrationEvent:
     if not orchestration_event_data:
         raise ValueError("Missing 'orchestration_event' in Lambda event")
     if orchestration_event_data.get("contract_version") == 2:
-        assert_credential_free(orchestration_event_data)
+        assert_credential_free(event)
     return OrchestrationEvent.model_validate(orchestration_event_data)
 
 
